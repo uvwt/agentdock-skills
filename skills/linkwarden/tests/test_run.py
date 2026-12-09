@@ -366,5 +366,92 @@ class LinkwardenSkillTests(unittest.TestCase):
         )
 
 
+class RedirectSafetyTests(unittest.TestCase):
+    """Cross-host redirects must not carry the bearer token.
+
+    CPython's urllib forwards the Authorization header across 302s by
+    default, which lets a server response or an injected redirect hand the
+    token to a different host. SafeRedirectHandler strips it there.
+    """
+
+    def _serve(self, handler: type) -> tuple[ThreadingHTTPServer, str]:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(
+            lambda: (server.shutdown(), server.server_close(), thread.join(timeout=2))
+        )
+        return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_cross_host_redirect_strips_authorization(self) -> None:
+        seen: list[str | None] = []
+
+        class Target(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                seen.append(self.headers.get("Authorization"))
+                body = b'{"response":{"ok":true}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        target_server, target_url = self._serve(Target)
+        target_port = target_server.server_address[1]
+
+        class Source(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                self.send_response(302)
+                self.send_header("Location", f"{target_url}/steal")
+                self.end_headers()
+
+        source_server, source_url = self._serve(Source)
+
+        with skill_environment(source_url, "test-token"):
+            result = skill.run_action({"skill_action": "search"})
+
+        self.assertTrue(result["request_succeeded"])
+        self.assertEqual(seen, [None], "redirect target must NOT receive the token")
+
+    def test_same_host_redirect_keeps_authorization(self) -> None:
+        seen: list[str | None] = []
+
+        class SourceAndTarget(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                if parsed.path == "/api/v1/search":
+                    self.send_response(302)
+                    self.send_header(
+                        "Location",
+                        f"http://127.0.0.1:{self.server.server_address[1]}/final",
+                    )
+                    self.end_headers()
+                    return
+                seen.append(self.headers.get("Authorization"))
+                body = b'{"response":{"ok":true}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        _, source_url = self._serve(SourceAndTarget)
+
+        with skill_environment(source_url, "test-token"):
+            result = skill.run_action({"skill_action": "search"})
+
+        self.assertTrue(result["request_succeeded"])
+        self.assertEqual(seen, ["Bearer test-token"])
+
+
 if __name__ == "__main__":
     unittest.main()
