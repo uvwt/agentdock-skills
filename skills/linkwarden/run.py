@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 SKILL_VERSION = "1.1.0"
 UPSTREAM_REPOSITORY = "https://github.com/linkwarden/linkwarden"
@@ -108,6 +108,30 @@ def compact_query(query: dict[str, Any] | None) -> dict[str, Any]:
     return result
 
 
+class SafeRedirectHandler(HTTPRedirectHandler):
+    """Strip the bearer token when a redirect leaves the origin.
+
+    CPython's urllib forwards the Authorization header across redirects by
+    default, so a 302 from the server (or one injected by a network attacker
+    on plaintext http://) can hand the bearer token to a different host.
+    Policy (matches the requests library): same-host redirects keep auth,
+    including http->https upgrades; auth is stripped when the host changes
+    or the scheme downgrades.
+    """
+
+    def redirect_request(self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Request | None:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old = urlsplit(req.full_url)
+        new = urlsplit(newurl)
+        if old.netloc != new.netloc or (old.scheme == "https" and new.scheme == "http"):
+            for name in list(new_req.headers):
+                if name.lower() == "authorization":
+                    new_req.remove_header(name)
+        return new_req
+
+
 def request_api(
     config: RuntimeConfig,
     endpoint: str,
@@ -141,9 +165,12 @@ def request_api(
         headers["Content-Type"] = "application/json"
 
     request = Request(url, data=data, headers=headers, method=method.upper())
-    context = ssl._create_unverified_context() if config.insecure_tls else None
+    handlers: list[Any] = [SafeRedirectHandler]
+    if config.insecure_tls:
+        handlers.append(HTTPSHandler(context=ssl._create_unverified_context()))
+    opener = build_opener(*handlers)
     try:
-        with urlopen(request, timeout=timeout, context=context) as response:
+        with opener.open(request, timeout=timeout) as response:
             raw = response.read()
             status = response.status
             content_type = response.headers.get("Content-Type", "")
